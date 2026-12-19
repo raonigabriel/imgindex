@@ -9,6 +9,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # x86_64 CI builds the same Haswell baseline as releases
+  RUSTFLAGS: -C target-cpu=haswell
+  CFLAGS: -march=haswell -O3
+  CXXFLAGS: -march=haswell -O3
+
 jobs:
   test:
     name: Clippy + tests (linux x64)

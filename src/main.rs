@@ -441,7 +441,7 @@ fn run_generate_embeddings(db_path: &Path, key: Option<&str>) -> Result<(), Box<
     );
     // Warm-up semantics: fetch ALL model files (vision + text + tokenizer)
     // so every later usage scenario works offline, not just this pass.
-    // The first ever run downloads ~512 MB — per-file progress lines show
+    // The first ever run downloads ~416 MB — per-file progress lines show
     // what was cached and what had to come over the network.
     let fetched = embed::ensure_models().map_err(|e| e.to_string())?;
     embed::report_fetched(&fetched);

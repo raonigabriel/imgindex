@@ -57,8 +57,9 @@ Every GitHub release publishes two Linux executables:
 `imgindex-linux-amd64` (x86_64) and `imgindex-linux-arm64` (aarch64).
 Everything is linked in — SQLite/SQLCipher, OpenSSL, USearch and ONNX
 Runtime — so the only runtime requirements are a system with glibc
-2.38 or newer and the standard C++ runtime (`libstdc++6`, present on
-essentially every desktop and server distro). The SigLIP 2 model
+2.43 or newer and the standard C++ runtime (`libstdc++6`, present on
+essentially every desktop and server distro). The x86_64 binary is built for Haswell-class CPUs and newer
+(AVX2 + FMA required). The SigLIP 2 model
 downloads on first use into the Hugging Face cache.
 
 ```bash
@@ -100,8 +101,7 @@ that it's a normal cargo build.
         ┌───────────────────────── single transaction ◀─────────────┘
         ▼
   image_index.db (SQLite, append-only)     image_index.safegraphs (pHash section) (USearch)
-  └─ images: one row per (file, scan)      └─ pHash bit[64] + SigLIP f32[768]
-                                           └─ semantic: SigLIP 2 f32[768]
+  └─ images: one row per (file, scan)      └─ pHash bit[64] + semantic f32[768]
 ```
 
 - **`--create`** — the fast pass. A producer thread walks the tree and
@@ -138,7 +138,7 @@ copies across different files.
 **SigLIP 2** captures *meaning*: same scene, same subject, same page
 type — even across different resolutions, crops and dates — and because
 it is a CLIP-style dual encoder, the same space also contains **text**
-embeddings, which is what makes future natural-language search possible.
+embeddings, which is what makes natural-language search (`--search`) possible.
 
 Use them together: pHash for exact-ish duplicate detection, SigLIP 2 for
 "find me more like this". The db never stores either hash — the USearch
@@ -349,50 +349,52 @@ images.
 ## The model files and the Hugging Face cache
 
 The ML side — `--generate-embeddings`, `--search` and
-`--download-model` — shares three files from one Hugging Face repo,
-[`onnx-community/siglip2-base-patch32-256-ONNX`](https://huggingface.co/onnx-community/siglip2-base-patch32-256-ONNX)
-— SigLIP 2 base, quantized to **q4f16** (4-bit weights, fp16
-activations). Why q4f16 and not the smaller-looking int8 exports: int8
-uses `ConvInteger` ops that ONNX Runtime's CPU provider does not
-implement, so q4f16 is not just smaller, it actually runs. Full
-research: [docs/embedding-model-research.md](docs/embedding-model-research.md).
+`--download-model` — uses SigLIP 2 base patch32-256 in a locally
+generated **static W8A8** quantization (SmoothQuant alpha=0.7,
+static QDQ calibrated on a COCO subset, MatMul output
+requantization excluded). Measured against the previous upstream
+q4f16 export: better COCO text-to-image recall (R@1 62.0 vs 58.8),
+smaller (416 vs 535 MB), faster on CPU x86_64 and ARM64, and
+embeddings cross-compatible with a q4f16-built index.
 
 | File | Size | Loaded by |
 |---|---|---|
-| `onnx/vision_model_q4f16.onnx` | ~56 MB | `--generate-embeddings` (image tower) |
-| `onnx/text_model_q4f16.onnx` | ~423 MB | `--search` (text tower) |
+| `onnx/vision_model_static.onnx` | ~92 MB | `--generate-embeddings` (image tower) |
+| `onnx/text_model_static.onnx` | ~272 MB | `--search` (text tower) |
 | `tokenizer.json` | ~33 MB | `--search` (query tokenization) |
 
-`--generate-embeddings` and `--download-model` deliberately fetch **all
-three** (warm-up semantics), so a library indexed once can be searched
-with no further downloads — `--search` itself loads only the text
-tower and the tokenizer. Apache-2.0 weights. Everything lands in the
-official Hugging Face cache, content-addressed and deduplicated:
+The files are hosted at
+[`raonigabriel/siglip2-base-patch32-256-static-w8a8`](https://huggingface.co/raonigabriel/siglip2-base-patch32-256-static-w8a8)
+and `--download-model` fetches them into the official Hugging Face
+cache like any HF model:
 
 ```
-<cache>/hub/models--onnx-community--siglip2-base-patch32-256-ONNX/
-├── snapshots/<commit>/onnx/vision_model_q4f16.onnx   → ../../blobs/<etag>
-├── snapshots/<commit>/onnx/text_model_q4f16.onnx     → ../../blobs/<etag>
-└── snapshots/<commit>/tokenizer.json                 → ../../blobs/<etag>
+<cache>/hub/models--raonigabriel--siglip2-base-patch32-256-static-w8a8/
+├── snapshots/<commit>/onnx/vision_model_static.onnx
+├── snapshots/<commit>/onnx/text_model_static.onnx
+└── snapshots/<commit>/tokenizer.json
 ```
 
-That is the same layout every HF client uses, so imgindex, `hf
-download`, `transformers` and any Python tool all read — and share —
-the same copy of the model.
+### CPU threads: automatic, with manual override
 
-**Where the cache is** — resolved in this order: `HF_HUB_CACHE` →
-`HUGGINGFACE_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface`
-→ `~/.cache/huggingface`. Two more variables matter for special
-setups: `HF_ENDPOINT` (mirror/proxy base URL instead of
-huggingface.co) and `HF_TOKEN` / `HF_TOKEN_PATH` (authenticated
-endpoints).
+imgindex detects the optimal ONNX Runtime intra-op thread count from
+CPU topology at startup — no configuration needed:
 
-**Offline behavior** — once the three files are cached,
-`--generate-embeddings` and `--search` run with the network completely
-disabled, reading the cache without writing anything (the online path,
-by contrast, revalidates against the Hub and writes lock files even on
-a cache hit). That is what makes `--download-model` a complete air-gap
-prep command.
+- **x86_64**: physical cores only. Hyperthreading siblings are
+  ignored (measured slower past the physical core count: on a
+  12-core/24-thread Xeon, 12 threads beat 16 and 24).
+- **ARM64 big.LITTLE**: only the big cluster counts (e.g. 4 on an
+  RK3588's 4xA76+4xA55; letting the little cores join measured
+  slower).
+- Capped at 16. The choice and its reason are logged to stderr at
+  startup (`ort threads: 12 (12 physical cores, ...)`).
+
+To force a specific count — shared machine, cron job that must not
+hog the box, benchmarking — set `IMGINDEX_THREADS`:
+
+```bash
+IMGINDEX_THREADS=4 imgindex --generate-embeddings
+```
 
 ## Notes
 
@@ -447,7 +449,7 @@ the mounts in the examples below explain themselves:
    `/data`; point `-w`/`--workdir` wherever you want the state.
 3. **The model cache is `$HOME/.cache/huggingface`** — inside the
    container that is `/home/ubuntu/.cache/huggingface` (`HF_HOME` and
-   `HF_HUB_CACHE` are respected). The SigLIP 2 weights total ~512 MB
+   `HF_HUB_CACHE` are respected). The SigLIP 2 weights total ~416 MB
    (see [the model section](#the-model-files-and-the-hugging-face-cache)
    for the file breakdown); bind-mounting your existing host cache
    there means the download happens once and is shared with host
@@ -527,7 +529,7 @@ docker run --rm \
   ghcr.io/raonigabriel/imgindex:latest --create /library
 
 # Pass 3 — two extra mounts, both required:
-#   * the HF cache, so the model is not re-downloaded (~512 MB) into
+#   * the HF cache, so the model is not re-downloaded (~416 MB) into
 #     the ephemeral container — note it goes to the REAL cache path,
 #     /home/ubuntu/.cache/huggingface, matching the container's HOME;
 #   * the library again: the enrichment pass re-opens the files
