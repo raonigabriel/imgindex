@@ -385,13 +385,12 @@ fn intra_threads() -> usize {
     use std::sync::OnceLock;
     static CHOICE: OnceLock<usize> = OnceLock::new();
     *CHOICE.get_or_init(|| {
-        if let Ok(v) = std::env::var("IMGINDEX_THREADS") {
-            if let Ok(n) = v.parse::<usize>() {
-                if n >= 1 {
-                    eprintln!("ort threads: {n} (IMGINDEX_THREADS)");
-                    return n;
-                }
-            }
+        if let Ok(v) = std::env::var("IMGINDEX_THREADS")
+            && let Ok(n) = v.parse::<usize>()
+            && n >= 1
+        {
+            eprintln!("ort threads: {n} (IMGINDEX_THREADS)");
+            return n;
         }
         let (n, why) = detect_threads();
         eprintln!("ort threads: {n} ({why})");
@@ -413,12 +412,12 @@ fn detect_threads() -> (usize, String) {
             .and_then(|t| t.trim().parse::<u64>().ok())
         })
         .collect();
-    if freqs.len() == logical {
-        if let Some(&max) = freqs.iter().max() {
-            let big = freqs.iter().filter(|&&f| f == max).count();
-            if big >= 1 && big < logical {
-                return (big, format!("big cluster: {big} of {logical} cores at max freq"));
-            }
+    if freqs.len() == logical
+        && let Some(&max) = freqs.iter().max()
+    {
+        let big = freqs.iter().filter(|&&f| f == max).count();
+        if big >= 1 && big < logical {
+            return (big, format!("big cluster: {big} of {logical} cores at max freq"));
         }
     }
     // Physical cores from sysfs topology: unique (package, core).
