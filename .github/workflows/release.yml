@@ -31,8 +31,14 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
+            # Haswell baseline (AVX2+FMA): matches the Xeon bench
+            # configuration; pre-Haswell x86_64 is not supported.
+            rustflags: -C target-cpu=haswell
+            cflags: -march=haswell -O3
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            rustflags: ""
+            cflags: ""
     runs-on: ${{ matrix.runner }}
     container:
       image: ubuntu:26.04
@@ -73,6 +79,10 @@ jobs:
           prefix-key: imgindex-${{ matrix.arch }}
 
       - name: Build (release)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          CFLAGS: ${{ matrix.cflags }}
+          CXXFLAGS: ${{ matrix.cflags }}
         run: cargo build --release
 
       - name: Package
