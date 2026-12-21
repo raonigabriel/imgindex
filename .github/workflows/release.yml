@@ -15,13 +15,15 @@ env:
 
 jobs:
   # Native builds, one job per architecture, in parallel. Each runs inside
-  # an ubuntu:26.04 container on a NATIVE runner — no QEMU, so the arm64
+  # an ubuntu:24.04 container on a NATIVE runner — no QEMU, so the arm64
   # build is as fast as the amd64 one. Build and runtime glibc move
-  # together: the Dockerfile runtime image is ubuntu:26.04 too (the
-  # binary's glibc symbol floor — 2.43, float-math symbols via
+  # together: the Dockerfile runtime image is ubuntu:24.04 too (the
+  # binary's glibc symbol floor — 2.39, float-math symbols via
   # ORT/USearch — comes from the build container), and the docker job
   # smoke-tests the pushed image so a build/runtime mismatch fails CI
-  # instead of shipping. libssl-dev is build-time only: ort-sys's model
+  # instead of shipping. 24.04 is pinned on purpose (see renovate.json):
+  # a newer base raises the glibc floor and the binaries stop starting
+  # on current LTS distros. libssl-dev is build-time only: ort-sys's model
   # downloader links it; nothing of it ships in the runtime image.
   build:
     name: Build linux/${{ matrix.arch }}
@@ -41,7 +43,7 @@ jobs:
             cflags: ""
     runs-on: ${{ matrix.runner }}
     container:
-      image: ubuntu:26.04
+      image: ubuntu:24.04
     steps:
       - name: Install build prerequisites
         run: |
