@@ -1,6 +1,15 @@
 {
-  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    "config:recommended"
-  ]
+    "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+    "extends": [
+        "config:recommended"
+    ],
+    "packageRules": [
+        {
+            "allowedVersions": "24.04",
+            "description": "Ubuntu base is pinned to 24.04 on purpose: the release binaries inherit the build container's glibc floor (2.39 on 24.04). Bumping to 26.04 raises the floor to glibc 2.43 and the binaries stop starting on Ubuntu 24.04 LTS, Debian 13 and Linux Mint 22. Do not propose this update.",
+            "matchDepNames": [
+                "ubuntu"
+            ]
+        }
+    ]
 }

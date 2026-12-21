@@ -57,7 +57,7 @@ Every GitHub release publishes two Linux executables:
 `imgindex-linux-amd64` (x86_64) and `imgindex-linux-arm64` (aarch64).
 Everything is linked in — SQLite/SQLCipher, OpenSSL, USearch and ONNX
 Runtime — so the only runtime requirements are a system with glibc
-2.43 or newer and the standard C++ runtime (`libstdc++6`, present on
+2.39 or newer (Ubuntu 24.04+, Debian 13+, Linux Mint 22+) and the standard C++ runtime (`libstdc++6`, present on
 essentially every desktop and server distro). The x86_64 binary is built for Haswell-class CPUs and newer
 (AVX2 + FMA required). The SigLIP 2 model
 downloads on first use into the Hugging Face cache.
@@ -429,8 +429,8 @@ Images are published for **linux/amd64** and **linux/arm64** at
 `ghcr.io/raonigabriel/imgindex`. The examples below use `:latest`,
 which always points at the newest release (CI keeps the alias in sync
 on every version push). If you want reproducibility, pin a version
-instead: `0.17` follows patch releases of this minor, `0.17.0` is
-frozen to exactly this version. The container is Ubuntu 26.04 running
+instead: `0.20` follows patch releases of this minor, `0.20.0` is
+frozen to exactly this version. The container is Ubuntu 24.04 running
 as **uid 1000** (the base image's default user, whose home is
 `/home/ubuntu`) with nothing but `ca-certificates` and `libstdc++6`
 added — the binary is self-contained.
