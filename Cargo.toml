@@ -34,7 +34,7 @@ flate2 = "1"
 # PINNED at 0.43 (not the latest 0.44): rusqlite_migration 2.9 tracks
 # rusqlite ^0.43 and the two crates must share one Connection type.
 # Re-bump BOTH together when rusqlite_migration adopts 0.44.
-rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
 # Schema migrations, tracked in SQLite's own PRAGMA user_version — no
 # bookkeeping table. SQL lives in migrations/*.sql, embedded into the
 # binary at compile time (include_str!); nothing is read from disk at
