@@ -45,7 +45,7 @@ const SEMANTIC_QUANT: ScalarKind = ScalarKind::F16;
 /// 0.87 while ef≥2048 scores 0.92 at ~1 ms/query — invisible next to
 /// the model load every `--search` already pays.
 fn adaptive_ef(n: usize) -> usize {
-    n.max(64).min(2048)
+    n.clamp(64, 2048)
 }
 
 /// Container magic + section layout:
@@ -242,7 +242,9 @@ impl VectorStore {
     }
 
     /// The on-disk semantic quantization this store holds (F32 for
-    /// legacy v1 files, [`SEMANTIC_QUANT`] for new stores).
+    /// legacy v1 files, [`SEMANTIC_QUANT`] for new stores). Test-only
+    /// observation helper: the binary never needs to read it.
+    #[cfg(test)]
     pub fn semantic_quant(&self) -> ScalarKind {
         self.semantic_quant
     }
@@ -673,8 +675,10 @@ mod recall_bench {
 
         let mut rng = Rng(0x5EED_FA11 ^ 0xA5A5_5A5A);
         let mut image_qi: Vec<usize> = Vec::new();
-        // sampling with contains() is O(q*n) but 400 items is trivial
-        while image_qi.len() < 400 {
+        // sampling with contains() is O(q*n) but 400 items is trivial;
+        // never demand more distinct indices than the corpus has
+        let image_samples = 400.min(n);
+        while image_qi.len() < image_samples {
             let i = (rng.next() % n as u64) as usize;
             if !image_qi.contains(&i) {
                 image_qi.push(i);
@@ -726,16 +730,21 @@ mod recall_bench {
                 let mut elapsed = std::time::Duration::ZERO;
                 for (qi, (q, skip)) in queries.iter().enumerate() {
                     let t = Instant::now();
-                    let matches = idx.search(q, 10).expect("usearch search");
+                    // Image queries are corpus rows: self (distance 0)
+                    // always comes back, so over-fetch one neighbor and
+                    // score the first ten NON-self results — the same
+                    // pool the ground truth was built on. Text queries
+                    // are not in the index: plain top-10.
+                    let k = if skip.is_some() { 11 } else { 10 };
+                    let matches = idx.search(q, k).expect("usearch search");
                     elapsed += t.elapsed();
                     let skip_key = skip.map(|i| i as u64);
                     let (truth, kth_sim, sims) = &truths[qi];
                     let truth_set: std::collections::HashSet<u64> =
                         truth.iter().map(|i| *i as u64).collect();
-                    for key in &matches.keys {
-                        if Some(*key) == skip_key {
-                            continue;
-                        }
+                    for key in
+                        matches.keys.iter().filter(|key| Some(**key) != skip_key).take(10)
+                    {
                         if truth_set.contains(key) {
                             hits += 1;
                         }
@@ -816,7 +825,7 @@ mod recall_bench {
         }
         eprintln!("built f16 index over {n} x {d} in {:?}", started.elapsed());
 
-        let ef = (n.max(64)).min(2048);
+        let ef = n.clamp(64, 2048);
         index.change_expansion_search(ef);
         let mut rng = Rng(0xBEEF);
         let query: Vec<f32> = (0..d).map(|_| (rng.next() % 2000) as f32 / 1000.0 - 1.0).collect();
@@ -915,7 +924,7 @@ mod tests {
         let path = dir.join("image_index.safegraphs");
 
         // synthesize a legacy v1 (F32) store with two embeddings
-        let mut legacy = new_semantic_index(ScalarKind::F32).unwrap();
+        let legacy = new_semantic_index(ScalarKind::F32).unwrap();
         legacy.reserve(16).unwrap();
         let key_a = key_of("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1").unwrap();
         let key_b = key_of("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2").unwrap();

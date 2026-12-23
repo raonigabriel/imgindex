@@ -30,6 +30,7 @@
 //! enabling ort execution-provider cargo features and registering
 //! them on the session (silent CPU fallback is ORT's behavior).
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::OnceLock;
@@ -439,11 +440,19 @@ fn detect_threads() -> (usize, String) {
 }
 
 fn new_session(model_path: &Path) -> Result<Session, String> {
+    new_session_with_threads(model_path, intra_threads())
+}
+
+/// Same, with an explicit intra-op thread count — the pipeline runs K
+/// sessions x 1-2 threads instead of one session x all cores (measured:
+/// a single session saturates ~3 cores on batch 1; several small
+/// sessions use the machine far better).
+fn new_session_with_threads(model_path: &Path, intra: usize) -> Result<Session, String> {
     Session::builder(&ort_environment()?)
         .map_err(|e| format!("ort builder: {e}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| format!("ort optimization: {e}"))?
-        .with_intra_threads(intra_threads())
+        .with_intra_threads(intra.max(1))
         .map_err(|e| format!("ort threads: {e}"))?
         .commit_from_file(model_path)
         .map_err(|e| format!("ort load ({}): {e}", model_path.display()))
@@ -499,24 +508,45 @@ fn finish(shape: Vec<i64>, data: &[f32]) -> Vec<f32> {
     embedding
 }
 
-/// Vision encoder: image file -> 768-dim SigLIP 2 embedding.
-pub struct Embedder {
-    session: Session,
-}
+/// Side length of the SigLIP 2 vision input (shortest edge / crop).
+const VISION_INPUT_SIZE: usize = 256;
 
-impl Embedder {
-    pub fn new(model_path: &Path) -> Result<Self, String> {
-        Ok(Self { session: new_session(model_path)? })
+/// Preprocessed SigLIP 2 vision input, ready for the ORT session: the
+/// CHW float tensor produced by the [Preprocessor] and consumed by the
+/// [InferSession]. Plain data on purpose — this is the blob that
+/// crosses queues in the pipeline (~786 KB); ORT types stay inside the
+/// inference stage.
+pub type VisionTensor = Vec<f32>;
+
+/// CPU-only preprocessing: raw bytes -> decoded pixels (transient, never
+/// leaves this stage) -> resized/cropped -> CHW normalized tensor. No
+/// ORT state, so instances cost nothing and N workers scale linearly.
+pub struct Preprocessor;
+
+impl Preprocessor {
+    pub fn new() -> Result<Self, String> {
+        Ok(Self)
     }
 
-    /// SigLIP 2 preprocessing: resize the shortest edge to 256 px
-    /// (bilinear), center-crop to 256x256, scale to [0,1], normalize with
-    /// mean/std 0.5 (the OpenCLIP-style normalization SigLIP models are
-    /// trained with). Output is a CHW float tensor.
-    pub fn embed(&mut self, path: &Path) -> Result<Vec<f32>, String> {
-        const INPUT_SIZE: usize = 256;
-        let img = image::ImageReader::open(path)
-            .map_err(|e| format!("open: {e}"))?
+    /// SigLIP 2 preprocessing from raw image bytes: decode from memory,
+    /// center-crop to a square (crop FIRST: the resize output stays
+    /// 256x256 for any aspect ratio — a resize of the full padded frame
+    /// could allocate gigabytes on extreme strips), scale to [0,1],
+    /// normalize with mean/std 0.5 (the OpenCLIP-style normalization
+    /// SigLIP models are trained with). Output is a CHW float tensor.
+    /// The decoded pixel buffer (tens of MB for a camera photo) is
+    /// transient HERE and never escapes — only the 786 KB tensor
+    /// crosses queues.
+    pub fn preprocess_bytes(&self, bytes: &[u8]) -> Result<VisionTensor, String> {
+        let input_size = VISION_INPUT_SIZE;
+        // Anti-decompression-bomb guard: the decoder never allocates more
+        // than 192 MB of pixels (a 300 MP claim would otherwise). The
+        // SigLIP input is 256x256 — real photos are far below the cap.
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(192 * 1024 * 1024);
+        let mut reader = image::ImageReader::new(Cursor::new(bytes));
+        reader.limits(limits);
+        let img = reader
             .with_guessed_format()
             .map_err(|e| format!("format: {e}"))?
             .decode()
@@ -524,37 +554,35 @@ impl Embedder {
             .to_rgb8();
 
         let (w, h) = (img.width(), img.height());
-        let resized = if w != h || w != INPUT_SIZE as u32 {
-            // shortest edge to INPUT_SIZE, keep aspect, then center-crop
-            let scale = if w < h {
-                INPUT_SIZE as f32 / w as f32
-            } else {
-                INPUT_SIZE as f32 / h as f32
-            };
-            let (nw, nh) =
-                ((w as f32 * scale).round() as u32, (h as f32 * scale).round() as u32);
-            let resized = image::imageops::resize(
-                &img,
-                nw.max(1),
-                nh.max(1),
-                image::imageops::FilterType::Triangle,
-            );
-            let (rw, rh) = (resized.width(), resized.height());
-            let cx = rw.saturating_sub(INPUT_SIZE as u32) / 2;
-            let cy = rh.saturating_sub(INPUT_SIZE as u32) / 2;
-            image::imageops::crop_imm(
-                &resized,
-                cx,
-                cy,
-                INPUT_SIZE as u32,
-                INPUT_SIZE as u32,
-            )
-            .to_image()
-        } else {
+        // Center-crop the square FIRST, then resize. Resizing the full
+        // frame to the padded shape would allocate the whole long-edge
+        // buffer — a 1x60000 strip demands a 256x15,360,000 RGB8
+        // intermediate (~11.8 GB) and imageops::resize enforces no
+        // limit; one such file per worker could OOM the run. Crop-first
+        // bounds the resize output to 256x256 (~200 KB) for ANY aspect
+        // ratio, and the crop window is the same centered square the
+        // old path ended up taking (the resampling order differs).
+        let side = w.min(h);
+        let square = image::imageops::crop_imm(
+            &img,
+            (w - side) / 2,
+            (h - side) / 2,
+            side,
+            side,
+        )
+        .to_image();
+        let resized = if (w, h) == (input_size as u32, input_size as u32) {
             img
+        } else {
+            image::imageops::resize(
+                &square,
+                input_size as u32,
+                input_size as u32,
+                image::imageops::FilterType::Triangle,
+            )
         };
 
-        let n = INPUT_SIZE * INPUT_SIZE;
+        let n = input_size * input_size;
         let mut tensor = vec![0f32; 3 * n];
         for (i, p) in resized.pixels().enumerate() {
             let [r, g, b] = p.0;
@@ -562,13 +590,29 @@ impl Embedder {
             tensor[n + i] = (g as f32 / 255.0 - 0.5) / 0.5;
             tensor[2 * n + i] = (b as f32 / 255.0 - 0.5) / 0.5;
         }
+        Ok(tensor)
+    }
+}
 
+/// The ORT inference half of the vision encoder: preprocessed tensor ->
+/// 768-dim embedding. One instance per inference worker — sessions are
+/// the expensive resource the pipeline pools.
+pub struct InferSession {
+    session: Session,
+}
+
+impl InferSession {
+    /// The pipeline's shape: K sessions x few threads each.
+    pub fn new_with_threads(model_path: &Path, intra: usize) -> Result<Self, String> {
+        Ok(Self { session: new_session_with_threads(model_path, intra)? })
+    }
+
+    pub fn run(&mut self, tensor: VisionTensor) -> Result<Vec<f32>, String> {
         let input = Tensor::from_array((
-            [1i64, 3, INPUT_SIZE as i64, INPUT_SIZE as i64],
+            [1i64, 3, VISION_INPUT_SIZE as i64, VISION_INPUT_SIZE as i64],
             tensor,
         ))
         .map_err(|e| format!("ort tensor: {e}"))?;
-
         let outputs = self
             .session
             .run(ort::inputs!["pixel_values" => input])
@@ -648,5 +692,133 @@ impl TextEmbedder {
                 .map_err(|e| format!("ort run: {e}"))?
         };
         finish_embedding(&outputs)
+    }
+}
+
+#[cfg(test)]
+mod preprocess_tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(ctype: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = (body.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(ctype);
+        v.extend_from_slice(body);
+        let mut crc_input = Vec::with_capacity(4 + body.len());
+        crc_input.extend_from_slice(ctype);
+        crc_input.extend_from_slice(body);
+        v.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        v
+    }
+
+    /// Structurally VALID PNG claiming w x h: real CRCs everywhere and a
+    /// real (solid-black, zlib-compressed) IDAT — decodable content up
+    /// to the reader limits. w*h RGB bytes must exceed the 192 MB
+    /// decoder cap for the bomb test to exercise the limit specifically.
+    fn valid_png_with_dims(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit, RGB
+        v.extend(png_chunk(b"IHDR", &ihdr));
+        let row = vec![0u8; 1 + w as usize * 3]; // filter byte 0 + RGB
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        for _ in 0..h {
+            zlib.write_all(&row).expect("zlib write");
+        }
+        v.extend(png_chunk(b"IDAT", &zlib.finish().expect("zlib finish")));
+        v.extend(png_chunk(b"IEND", &[]));
+        v
+    }
+
+    /// A synthetic gradient PNG: exercises the byte path (decode →
+    /// resize/crop → normalize) without any model. The center pixel of a
+    /// horizontal gradient lands mid-range → normalized value ≈ 0.
+    #[test]
+    fn preprocess_bytes_survives_extreme_aspect_ratio() {
+        // Crop-first keeps the resize bounded: a 1x60000 strip (a
+        // ~11.8 GB padded resize under resize-then-crop) must
+        // preprocess instantly to a 256x256 tensor.
+        let pre = Preprocessor::new().unwrap();
+        let mut img = image::RgbImage::new(1, 60000);
+        for (_, _, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([80, 120, 200]);
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let tensor = pre.preprocess_bytes(&png).expect("extreme strip must preprocess");
+        assert_eq!(tensor.len(), 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+        // constant color survives: channel 0 is constant after normalize
+        let want = (80f32 / 255.0 - 0.5) / 0.5;
+        assert!(tensor[..VISION_INPUT_SIZE]
+            .iter()
+            .all(|v| (v - want).abs() < 0.02));
+    }
+
+    /// The allocation limit, specifically: a structurally valid PNG
+    /// claiming 10000x10000 RGB (300 MB > the 192 MB cap) must be
+    /// rejected by the reader limits. A malformed fixture would fail
+    /// the decode even with the limit removed — this one decodes right
+    /// up to the cap, so the error has to be the limit itself.
+    #[test]
+    fn preprocess_bytes_rejects_decode_bomb_by_limit() {
+        let pre = Preprocessor::new().unwrap();
+        let bomb = valid_png_with_dims(10000, 10000);
+        let err = pre
+            .preprocess_bytes(&bomb)
+            .expect_err("bomb must be rejected");
+        assert!(err.contains("decode:"), "failed at decode: {err}");
+        let low = err.to_lowercase();
+        assert!(
+            low.contains("limit") || low.contains("large"),
+            "limit-specific error: {err}"
+        );
+    }
+
+    #[test]
+    fn preprocess_bytes_produces_chw_normalized_tensor() {
+        let pre = Preprocessor::new().unwrap();
+
+        // 300x200 RGB: R sweeps 0..255 left→right, G fixed 128, B fixed 60
+        let mut img = image::RgbImage::new(300, 200);
+        for (x, _y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([((x * 255) / 299) as u8, 128, 60]);
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let tensor = pre.preprocess_bytes(&png).expect("preprocess");
+        let n = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        assert_eq!(tensor.len(), 3 * n, "CHW: 3 channels x 256x256");
+
+        // everything normalized to [-1, 1]
+        assert!(tensor.iter().all(|v| (-1.0..=1.0).contains(v)));
+
+        // center of the 256x256 crop samples x≈150/300 → R≈128 → ≈0.004
+        let center = n / 2 + VISION_INPUT_SIZE / 2;
+        assert!(tensor[center].abs() < 0.15, "R center: {}", tensor[center]);
+        assert!((tensor[n + center] - (128.0 / 255.0 - 0.5) / 0.5).abs() < 0.1,
+            "G center: {}", tensor[n + center]);
+        assert!((tensor[2 * n + center] - (60.0 / 255.0 - 0.5) / 0.5).abs() < 0.1,
+            "B center: {}", tensor[2 * n + center]);
     }
 }

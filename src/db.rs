@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{Connection, params};
+use rusqlite_migration::{M, Migrations};
 
 /// An observation row for the `images` append-only log: what was found on
 /// disk at scan time. Perceptual hashes are NOT stored here — they live
@@ -14,6 +15,10 @@ pub struct ImageRow {
     pub size_bytes: u64,
     pub width: i64,
     pub height: i64,
+    /// Raw EXIF orientation (1-8) from the container; None when absent.
+    /// The faces JSON coordinates live in the SAME stored-pixel space
+    /// as width/height — apply this value to view upright.
+    pub orientation: Option<i64>,
     pub created_at: Option<i64>,
     pub modified_at: Option<i64>,
     pub metadata: Option<String>,
@@ -87,7 +92,8 @@ CREATE TABLE IF NOT EXISTS images (
     scanned_at     INTEGER NOT NULL,
     -- Image metadata as a JSON object, NAMESPACED BY SOURCE — not only
     -- EXIF: {"exif": {"Tag": "display value", ...}} holds EXIF from
-    -- JPEG/TIFF containers and the Exif/EXIF chunks of PNG/WebP;
+    -- JPEG/TIFF containers and the Exif/EXIF chunks of PNG/WebP (MAIN
+    -- picture only — the thumbnail IFD is ignored);
     -- {"png_text": {"Keyword": "text", ...}} holds PNG-native text
     -- metadata from tEXt/zTXt/iTXt/tIME chunks. Namespaces appear only
     -- when present; NULL when the file carries neither.
@@ -256,8 +262,9 @@ EXECUTED INDEX DDL (created after each bulk load):
   ```
 
 - metadata is a JSON object NAMESPACED BY SOURCE — `exif` (JPEG/TIFF
-  containers and PNG/WebP Exif/EXIF chunks) and `png_text` (tEXt/zTXt/
-  iTXt/tIME chunks); a namespace may be absent:
+  containers and PNG/WebP Exif/EXIF chunks, MAIN picture only — the
+  thumbnail IFD is ignored) and `png_text` (tEXt/zTXt/iTXt/tIME
+  chunks); a namespace may be absent:
 
   ```sql
   SELECT json_extract(metadata, '$.exif.Model'),
@@ -331,7 +338,38 @@ pub fn open(path: &Path, key: Option<&str>) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-pub fn create_table(conn: &Connection) -> rusqlite::Result<()> {
+/// The schema HISTORY: applied in order on every open, tracked in
+/// SQLite's own `PRAGMA user_version` (no bookkeeping table). The SQL
+/// lives in `migrations/*.sql`, embedded into the binary at compile
+/// time (include_str!); nothing is read from disk at runtime.
+/// Nomenclature: no "V0" prefixes — the list position IS the version.
+/// v1 = baseline schema (idempotent CREATE IF NOT EXISTS: pre-migration
+/// databases land here harmlessly); v2 = images.orientation column
+/// (primary-IFD value; no JSON backfill — the flattened JSON can't
+/// disambiguate primary from thumbnail EXIF).
+fn migrations() -> Migrations<'static> {
+    Migrations::new(vec![
+        M::up(include_str!("../migrations/0001_images_baseline.sql")),
+        M::up(include_str!(
+            "../migrations/0002_images_orientation_column.sql"
+        )),
+    ])
+}
+
+/// Bring the database to the latest schema version (idempotent: a
+/// database already there is untouched).
+pub fn migrate(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    // A larger page cache makes the bulk load (and index rebuild) cheaper.
+    conn.execute_batch("PRAGMA cache_size = -32768;")?;
+    migrations().to_latest(conn)?;
+    Ok(())
+}
+
+pub fn create_table(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    // migrations first (PRAGMA user_version tracks them), then the
+    // idempotent baseline DDL as a self-heal for databases whose objects
+    // predate version tracking.
+    migrate(conn)?;
     // A larger page cache makes the bulk load (and index rebuild) cheaper.
     conn.execute_batch("PRAGMA cache_size = -32768;")?;
     conn.execute_batch(IMAGES_SQL)?;
@@ -368,9 +406,9 @@ pub fn insert_image(
     conn.execute(
         "INSERT INTO images
             (hostname, path_hash, path, content_hash, mime_type,
-             size_bytes, width, height, created_at, modified_at,
-             scanned_at, metadata)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             size_bytes, width, height, orientation, created_at,
+             modified_at, scanned_at, metadata)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             hostname,
             row.path_hash,
@@ -380,6 +418,7 @@ pub fn insert_image(
             row.size_bytes as i64,
             row.width,
             row.height,
+            row.orientation,
             row.created_at,
             row.modified_at,
             scanned_at,

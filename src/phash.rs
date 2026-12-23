@@ -27,25 +27,53 @@ fn big_decode_lock() -> &'static Mutex<()> {
 }
 
 /// Pixel dimensions read from the image header — cheap, no full decode.
-/// Used by `--create` so it can record dimensions without hashing work.
-/// The error is kept (not stringly-flattened) so callers can report WHY
-/// a file with valid image magic failed its header read.
-pub fn dimensions_of(path: &Path) -> Result<(u32, u32), image::ImageError> {
-    image::ImageReader::open(path)
-        .map_err(image::ImageError::IoError)?
-        .with_guessed_format()
-        .map_err(image::ImageError::IoError)?
+/// Header read straight from the decoded-once buffer — no second file
+/// read. The error is kept (not stringly-flattened) so callers can
+/// report WHY a file with valid image magic failed its header read.
+pub fn dimensions_of_bytes(bytes: &[u8]) -> Result<(u32, u32), image::ImageError> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()?
         .into_dimensions()
 }
 
 /// Decode the image once and produce its 64-bit perceptual hash.
 /// Returns `None` when the image doesn't meet the bar: undecodable
-/// content or a blank hash-unreliable image. Big images are NOT excluded:
-/// they are decoded with bounded memory pressure instead.
+/// content, absurd claimed dimensions, a file above the pipeline's
+/// per-file cap, or a blank hash-unreliable image. Big images are NOT
+/// excluded: they are decoded with bounded memory pressure instead.
+///
+/// Path-based variant (standalone callers, e.g. the pHash backfill):
+/// the header is inspected straight from the file BEFORE any full
+/// read — a bomb with absurd claimed dimensions dies on its header
+/// bytes — and the subsequent raw read is bounded by the same
+/// per-file cap the pipeline enforces. Callers that already own a
+/// bounded buffer go through [`analyze_bytes`].
 pub fn analyze(path: &Path) -> Option<i64> {
+    // Header first: the claimed dimensions cost a few header bytes,
+    // never the whole file.
+    let (width, height) = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if width as u64 * height as u64 > MAX_DECODE_PIXELS {
+        return None;
+    }
+    // Bound the raw read: same per-file cap as the pipeline's stage.
+    if std::fs::metadata(path).ok()?.len() > crate::pipeline::FILE_SIZE_CAP {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    analyze_bytes(&bytes)
+}
+
+/// Byte-slice variant (feat/pipeline-uow): one decode from the shared
+/// buffer — the pipeline never re-reads the file for the pHash pass.
+pub fn analyze_bytes(bytes: &[u8]) -> Option<i64> {
     // Cheap header read first: the dimensions decide the decode strategy
     // (and let absurd allocations be refused before they happen).
-    let (width, height) = dims_of(path)?;
+    let (width, height) = dimensions_of_bytes(bytes).ok()?;
     let pixels = width as u64 * height as u64;
     if pixels > MAX_DECODE_PIXELS {
         return None;
@@ -56,20 +84,17 @@ pub fn analyze(path: &Path) -> Option<i64> {
     let _heavy_guard = (pixels > BIG_DECODE_PIXELS)
         .then(|| big_decode_lock().lock().unwrap());
 
-    let gray = decode_gray(path)?;
+    let gray = decode_gray_bytes(bytes)?;
     dct_phash(&gray)
 }
 
-fn dims_of(path: &Path) -> Option<(u32, u32)> {
-    dimensions_of(path).ok()
-}
-
-fn decode_gray(path: &Path) -> Option<GrayImage> {
+fn decode_gray_bytes(bytes: &[u8]) -> Option<GrayImage> {
     let mut limits = image::Limits::default();
     // Backstop allocation cap ~ MAX_DECODE_PIXELS in RGB bytes.
     limits.max_alloc = Some(MAX_DECODE_PIXELS.saturating_mul(4));
-    let mut reader = image::ImageReader::open(path).ok()?
-        .with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
     reader.limits(limits);
     let img = reader.decode().ok()?;
     Some(img.grayscale().into_luma8())
@@ -199,6 +224,74 @@ mod tests {
     fn blank_images_get_no_hash() {
         let flat = GrayImage::from_pixel(64, 64, Luma([200]));
         assert_eq!(dct_phash(&flat), None);
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(ctype: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = (body.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(ctype);
+        v.extend_from_slice(body);
+        let mut crc_input = Vec::with_capacity(4 + body.len());
+        crc_input.extend_from_slice(ctype);
+        crc_input.extend_from_slice(body);
+        v.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        v
+    }
+
+    /// Structurally valid PNG (real CRCs) claiming w x h — IHDR + IEND
+    /// only: a header read succeeds, a decode cannot. The header test's
+    /// `None` must come from the pixel ceiling, not a CRC parse failure.
+    fn png_header_with_dims(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut body = Vec::new();
+        body.extend_from_slice(&w.to_be_bytes());
+        body.extend_from_slice(&h.to_be_bytes());
+        body.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit, RGB
+        v.extend(png_chunk(b"IHDR", &body));
+        v.extend(png_chunk(b"IEND", &[]));
+        v
+    }
+
+    /// The path wrapper rejects an absurd header claim on its header
+    /// bytes (2.5G pixels > MAX_DECODE_PIXELS) and still hashes real
+    /// files to the exact same fingerprint as the buffer path.
+    #[test]
+    fn path_analyze_rejects_absurd_header_and_hashes_real_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "imgindex_phash_bomb_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bomb = dir.join("bomb.png");
+        std::fs::write(&bomb, png_header_with_dims(50000, 50000)).unwrap();
+        assert_eq!(analyze(&bomb), None, "absurd claim must die on the header");
+
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(gradient(3, 1))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let real = dir.join("real.png");
+        std::fs::write(&real, &png).unwrap();
+        let hash = analyze(&real).expect("textured image must hash");
+        assert_eq!(analyze_bytes(&png), Some(hash), "paths and bytes agree");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
