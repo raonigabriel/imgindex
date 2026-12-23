@@ -1,5 +1,4 @@
-use std::io::{BufReader, Read};
-use std::path::Path;
+use std::io::{Cursor, Read};
 
 use serde_json::{Map, Value};
 
@@ -16,21 +15,22 @@ const MAX_PNG_PREFIX_BYTES: u64 = 2 * 1024 * 1024;
 /// Extract image metadata and serialize it as a JSON object namespaced by
 /// source. NOT assumed to be EXIF only:
 ///
-///   {"exif":     {"Tag": "display value", ...},   // JPEG/TIFF containers and the Exif/EXIF chunks of PNG/WebP
+///   {"exif":     {"Tag": "display value", ...},   // JPEG/TIFF containers and the Exif/EXIF chunks of PNG/WebP — MAIN picture only (thumbnail IFD ignored)
 ///    "png_text": {"Keyword": "text", ...}}       // PNG tEXt / zTXt / iTXt / tIME chunks
 ///
-/// Returns `None` when the file carries neither kind; unsupported or
-/// unreadable content simply yields no metadata.
-pub fn extract(path: &Path, mime_type: &str) -> Option<String> {
+/// Returns `None` when the content carries neither kind; unsupported or
+/// unreadable content simply yields no metadata. The pipeline hands the
+/// decoded-once buffer straight here — no second file read.
+pub fn extract_bytes(bytes: &[u8], mime_type: &str) -> Option<String> {
     let mut root = Map::new();
 
-    let exif = exif_map(path);
+    let exif = exif_map(bytes);
     if !exif.is_empty() {
         root.insert("exif".into(), Value::Object(exif));
     }
 
     if mime_type == "image/png" {
-        let png_text = png_text_map(path);
+        let png_text = png_text_map(bytes);
         if !png_text.is_empty() {
             root.insert("png_text".into(), Value::Object(png_text));
         }
@@ -45,16 +45,19 @@ pub fn extract(path: &Path, mime_type: &str) -> Option<String> {
 
 /// EXIF via a kamadak-exif container read: JPEG/TIFF directly, the `eXIf`
 /// chunk of PNGs, the `EXIF` chunk of WebPs. Absent/unsupported -> empty.
-fn exif_map(path: &Path) -> Map<String, Value> {
+fn exif_map(bytes: &[u8]) -> Map<String, Value> {
     let mut map = Map::new();
-    let Ok(file) = std::fs::File::open(path) else {
-        return map;
-    };
     let reader = exif::Reader::new();
-    let Ok(container) = reader.read_from_container(&mut BufReader::new(&file)) else {
+    let Ok(container) = reader.read_from_container(&mut Cursor::new(bytes)) else {
         return map;
     };
-    for field in container.fields() {
+    // The MAIN picture only: the thumbnail IFD carries its own copies
+    // of shared tags (Orientation, ImageWidth, ...) and this map is
+    // keyed by tag name alone — letting thumbnail fields in means
+    // last-writer-wins and the stored value cannot be trusted. Sub-IFDs
+    // (Exif/GPS: DateTimeOriginal, ISO, ...) describe the main picture
+    // and stay.
+    for field in container.fields().filter(|f| f.ifd_num != exif::In::THUMBNAIL) {
         let key = field.tag.to_string();
         let mut value = field.display_value().to_string();
         if value.chars().count() > MAX_VALUE_LEN {
@@ -66,22 +69,29 @@ fn exif_map(path: &Path) -> Map<String, Value> {
     map
 }
 
+/// Raw EXIF orientation (1-8) from the `images.orientation` column's
+/// source: the container's EXIF as carried by these bytes. `None` when
+/// the container carries no EXIF orientation. Kept separate from
+/// `extract` so the pipeline can read it from the decoded-once buffer
+/// without a second file read.
+pub fn orientation_of_bytes(bytes: &[u8]) -> Option<i64> {
+    let container = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(bytes))
+        .ok()?;
+    let field = container
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    let v = field.value.get_uint(0)?;
+    (1..=8).contains(&v).then_some(v as i64)
+}
+
 /// PNG-native text metadata: read a bounded prefix of the file and decode
 /// the text/timing chunks it contains.
-fn png_text_map(path: &Path) -> Map<String, Value> {
+fn png_text_map(bytes: &[u8]) -> Map<String, Value> {
     let mut map = Map::new();
-    let Ok(file) = std::fs::File::open(path) else {
-        return map;
-    };
-    let mut data = Vec::new();
-    if BufReader::new(file)
-        .take(MAX_PNG_PREFIX_BYTES)
-        .read_to_end(&mut data)
-        .is_err()
-    {
-        return map;
-    }
-    for (key, value) in png_text_chunks(&data) {
+    // text chunks always precede the image data in practice: a bounded
+    // prefix bounds the walk (the cap now applies to the caller's buffer)
+    let end = bytes.len().min(MAX_PNG_PREFIX_BYTES as usize);
+    for (key, value) in png_text_chunks(&bytes[..end]) {
         map.insert(key, Value::String(value));
     }
     map
@@ -233,6 +243,18 @@ mod tests {
         assert!(got.contains(&("Description".to_string(), "utf8 ✓".to_string())));
         assert!(got.contains(&("Comment".to_string(), "compressed comment".to_string())));
         assert!(got.contains(&("tIME".to_string(), "2026-11-12 15:30:00".to_string())));
+    }
+
+    #[test]
+    fn extract_bytes_reads_png_text() {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend(chunk(b"tEXt", b"Title\x00my title"));
+        data.extend(chunk(b"IEND", b""));
+        let got = extract_bytes(&data, "image/png").expect("metadata expected");
+        assert!(got.contains("png_text"), "namespaced: {got}");
+        assert!(got.contains("my title"), "value in: {got}");
+        // non-PNG (or metadata-free) content: None, not an error
+        assert_eq!(extract_bytes(b"whatever", "image/jpeg"), None);
     }
 
     #[test]

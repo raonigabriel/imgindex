@@ -31,7 +31,15 @@ flate2 = "1"
 # ort-sys's build-time model downloader links the build container's
 # system OpenSSL instead (release.yml installs libssl-dev for it) —
 # neither ships in the runtime image.
-rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
+# PINNED at 0.43 (not the latest 0.44): rusqlite_migration 2.9 tracks
+# rusqlite ^0.43 and the two crates must share one Connection type.
+# Re-bump BOTH together when rusqlite_migration adopts 0.44.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
+# Schema migrations, tracked in SQLite's own PRAGMA user_version — no
+# bookkeeping table. SQL lives in migrations/*.sql, embedded into the
+# binary at compile time (include_str!); nothing is read from disk at
+# runtime.
+rusqlite_migration = "2.9"
 # vector search: pHash embeddings live in a separate USearch proximity-
 # graph index file (image_vectors.safegraphs). Needs cmake + g++ at BUILD
 # time only; the binary is self-contained.
